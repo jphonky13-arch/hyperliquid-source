@@ -427,11 +427,51 @@ impl InMemoryEvmRpcBackend {
     }
 
     pub fn insert_tx_and_receipt(&mut self, tx: RpcTransaction, receipt: RpcReceipt) {
-        for log in &receipt.logs {
-            self.logs.push(log.clone());
-        }
+        let block_number = receipt.block_number;
         self.transactions.insert(tx.hash, tx);
         self.receipts.insert(receipt.tx_hash, receipt);
+        // Receipt replies rebuild locator fields from metadata. The scan store
+        // used by `eth_getLogs` must carry those same values: stored receipt
+        // logs keep placeholders, so the copies are stamped here. Rebuilding
+        // the block after every insert keeps the block-global `logIndex`
+        // correct when receipts arrive out of `transactionIndex` order.
+        self.restamp_scan_logs(block_number);
+    }
+
+    fn restamp_scan_logs(&mut self, block_number: u64) {
+        let mut rows: Vec<RpcReceipt> = self
+            .receipts
+            .values()
+            .filter(|receipt| receipt.block_number == block_number)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|receipt| receipt.tx_index);
+        let hashes: BTreeSet<[u8; 32]> = rows.iter().map(|receipt| receipt.tx_hash).collect();
+        let indexes: BTreeSet<u64> = rows.iter().map(|receipt| receipt.tx_index).collect();
+        self.logs.retain(|log| {
+            if log.tx_hash.is_some_and(|hash| hashes.contains(&hash)) {
+                return false;
+            }
+            !(log.block_number == block_number && indexes.contains(&log.tx_index))
+        });
+        let mut next = 0u64;
+        for receipt in &rows {
+            for log in &receipt.logs {
+                self.logs.push(RpcLog {
+                    block_number: receipt.block_number,
+                    block_hash: receipt.block_hash,
+                    tx_hash: Some(receipt.tx_hash),
+                    tx_index: receipt.tx_index,
+                    log_index: next,
+                    address: log.address,
+                    topics: log.topics.clone(),
+                    data: log.data.clone(),
+                    block_timestamp: log.block_timestamp,
+                    removed: false,
+                });
+                next = next.saturating_add(1);
+            }
+        }
     }
 
     pub fn latest_block_number(&self) -> u64 {
@@ -2065,6 +2105,8 @@ fn scan_logs(
             // 0x16c01cd..0x16c0212: the block's transaction array can be
             // shorter than its receipts. Such a receipt still contributes logs.
             out.push(RpcLog {
+                // The scanned block's header hash wins over a stale stored copy,
+                // the same way its timestamp already does.
                 block_hash: header_hash,
                 block_timestamp: Some(header.timestamp),
                 tx_hash: header.tx_hashes.get(log.tx_index as usize).copied(),
